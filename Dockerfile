@@ -56,7 +56,7 @@ ARG CHIP=
 COPY model.tflite converted_model.tflite
 
 WORKDIR /opt/app/label
-RUN curl -L -o labels.txt https://github.com/google-coral/test_data/raw/master/coco_labels.txt
+COPY labels.txt labels.txt
 
 #-------------------------------------------------------------------------------
 # Build ACAP application

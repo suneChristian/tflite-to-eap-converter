@@ -6,7 +6,7 @@
             "appName": "object_detection",
             "vendor": "Axis Communications",
             "embeddedSdkVersion": "3.0",
-            "runOptions": "/usr/local/packages/object_detection/model/converted_model.tflite 300 300 80 1920 1080 50 /usr/local/packages/object_detection/label/labels.txt -c axis-a8-dlpu-tflite",
+            "runOptions": "/usr/local/packages/object_detection/model/converted_model.tflite 480 270 80 1920 1080 70 /usr/local/packages/object_detection/label/labels.txt -c axis-a8-dlpu-tflite",
             "vendorUrl": "https://www.axis.com",
             "runMode": "never",
             "version": "1.0.0"
