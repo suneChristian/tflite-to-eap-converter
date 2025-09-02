@@ -297,24 +297,38 @@ static bool setupLarod(const char* chipString,
     larodModel* loadedModel = NULL;
     bool ret                = false;
 
+    syslog(LOG_INFO, "DEBUG: Starting setupLarod with chipString: %s", chipString);
+    syslog(LOG_INFO, "DEBUG: Model file descriptor: %d", larodModelFd);
+
     // Set up larod connection.
     if (!larodConnect(&conn, &error)) {
         syslog(LOG_ERR, "%s: Could not connect to larod: %s", __func__, error->msg);
         goto end;
     }
+    syslog(LOG_INFO, "DEBUG: Successfully connected to larod");
 
     // List available chip id:s
     size_t numDevices = 0;
     syslog(LOG_INFO, "Available chip IDs:");
     const larodDevice** devices;
     devices = larodListDevices(conn, &numDevices, &error);
+    syslog(LOG_INFO, "DEBUG: Found %zu available devices", numDevices);
+    
     for (size_t i = 0; i < numDevices; ++i) {
         syslog(LOG_INFO, "%s: %s", "Chip", larodGetDeviceName(devices[i], &error));
-        ;
     }
+    
+    syslog(LOG_INFO, "DEBUG: Attempting to get device for chipString: %s", chipString);
     const larodDevice* dev = larodGetDevice(conn, chipString, 0, &error);
+    if (!dev) {
+        syslog(LOG_ERR, "DEBUG: Failed to get device for chipString: %s, error: %s", chipString, error->msg);
+        goto error;
+    }
+    syslog(LOG_INFO, "DEBUG: Successfully got device for chipString: %s", chipString);
     syslog(LOG_INFO,
            "Loading the model... This might take up to 5 minutes depending on your device model.");
+    syslog(LOG_INFO, "DEBUG: About to call larodLoadModel with fd=%d, device=%s", larodModelFd, chipString);
+    
     loadedModel = larodLoadModel(conn,
                                  larodModelFd,
                                  dev,
@@ -324,9 +338,11 @@ static bool setupLarod(const char* chipString,
                                  &error);
     if (!loadedModel) {
         syslog(LOG_ERR, "%s: Unable to load model: %s", __func__, error->msg);
+        syslog(LOG_ERR, "DEBUG: Model loading failed with error code: %d", error->code);
         goto error;
     } else {
         syslog(LOG_INFO, "Model loaded successfully");
+        syslog(LOG_INFO, "DEBUG: Model loaded successfully on device: %s", chipString);
     }
     *larodConn = conn;
     *model     = loadedModel;
@@ -354,12 +370,9 @@ end:
 int main(int argc, char** argv) {
     // Hardcode to use three image "color" channels (eg. RGB).
     const unsigned int CHANNELS = 3;
-    // Hardcode to set output bytes of four tensors from MobileNet V2 model.
+    // Set output bytes for binary classification model (single tensor)
     const unsigned int FLOATSIZE   = 4;
-    const unsigned int TENSOR1SIZE = 80 * FLOATSIZE;
-    const unsigned int TENSOR2SIZE = 20 * FLOATSIZE;
-    const unsigned int TENSOR3SIZE = 20 * FLOATSIZE;
-    const unsigned int TENSOR4SIZE = 1 * FLOATSIZE;
+    const unsigned int TENSOR1SIZE = 1 * FLOATSIZE;  // Single probability value
 
     // Name patterns for the temp file we will create.
 
@@ -373,9 +386,6 @@ int main(int argc, char** argv) {
     char OBJECT_DETECTOR_INPUT_FILE_PATTERN[] = "/tmp/larod.in.test-XXXXXX";
 
     char OBJECT_DETECTOR_OUT1_FILE_PATTERN[] = "/tmp/larod.out1.test-XXXXXX";
-    char OBJECT_DETECTOR_OUT2_FILE_PATTERN[] = "/tmp/larod.out2.test-XXXXXX";
-    char OBJECT_DETECTOR_OUT3_FILE_PATTERN[] = "/tmp/larod.out3.test-XXXXXX";
-    char OBJECT_DETECTOR_OUT4_FILE_PATTERN[] = "/tmp/larod.out4.test-XXXXXX";
 
     bool ret                        = false;
     ImgProvider_t* sdImageProvider  = NULL;
@@ -410,9 +420,6 @@ int main(int argc, char** argv) {
     void* larodInputAddr = MAP_FAILED;  // this address is both used for the output of the
                                         // preprocessing and input for the inference
     void* larodOutput1Addr = MAP_FAILED;
-    void* larodOutput2Addr = MAP_FAILED;
-    void* larodOutput3Addr = MAP_FAILED;
-    void* larodOutput4Addr = MAP_FAILED;
     int larodModelFd       = -1;
     int ppInputFd          = -1;
     int ppInputFdHD        = -1;
@@ -420,9 +427,6 @@ int main(int argc, char** argv) {
     int larodInputFd       = -1;  // This file descriptor is used for both as output for the pre
                                   // processing and input for the inference
     int larodOutput1Fd = -1;
-    int larodOutput2Fd = -1;
-    int larodOutput3Fd = -1;
-    int larodOutput4Fd = -1;
     char** labels      = NULL;   // This is the array of label strings. The label
                                  // entries points into the large labelFileData buffer.
     size_t numLabels    = 0;     // Number of entries in the labels array.
@@ -430,6 +434,31 @@ int main(int argc, char** argv) {
 
     // Open the syslog to report messages for "object_detection"
     openlog("object_detection", LOG_PID | LOG_CONS, LOG_USER);
+
+    // Check system resources
+    syslog(LOG_INFO, "DEBUG: Checking system resources...");
+    FILE* meminfo = fopen("/proc/meminfo", "r");
+    if (meminfo) {
+        char line[256];
+        while (fgets(line, sizeof(line), meminfo)) {
+            if (strstr(line, "MemTotal") || strstr(line, "MemAvailable") || strstr(line, "MemFree")) {
+                syslog(LOG_INFO, "DEBUG: %s", line);
+            }
+        }
+        fclose(meminfo);
+    }
+
+    // Check if DLPU modules are loaded
+    FILE* modules = fopen("/proc/modules", "r");
+    if (modules) {
+        char line[256];
+        while (fgets(line, sizeof(line), modules)) {
+            if (strstr(line, "dlpu") || strstr(line, "artpec")) {
+                syslog(LOG_INFO, "DEBUG: Loaded module: %s", line);
+            }
+        }
+        fclose(modules);
+    }
 
     args_t args;
     if (!parseArgs(argc, argv, &args)) {
@@ -446,6 +475,11 @@ int main(int argc, char** argv) {
     const int desiredHDImgHeight = args.raw_height;
     const int threshold          = args.threshold;
     const int quality            = args.quality;
+
+    syslog(LOG_INFO, "DEBUG: Parsed arguments - chipString: %s, modelFile: %s, labelsFile: %s", 
+           chipString, modelFile, labelsFile);
+    syslog(LOG_INFO, "DEBUG: Input dimensions: %dx%d, HD dimensions: %dx%d", 
+           inputWidth, inputHeight, desiredHDImgWidth, desiredHDImgHeight);
 
     syslog(LOG_INFO, "Finding best resolution to use as model input");
     unsigned int streamWidth  = 0;
@@ -559,10 +593,20 @@ int main(int argc, char** argv) {
 
     // Create larod models
     syslog(LOG_INFO, "Create larod models");
+    syslog(LOG_INFO, "DEBUG: Attempting to open model file: %s", modelFile);
     larodModelFd = open(modelFile, O_RDONLY);
     if (larodModelFd < 0) {
         syslog(LOG_ERR, "Unable to open model file %s: %s", modelFile, strerror(errno));
         goto end;
+    }
+    syslog(LOG_INFO, "DEBUG: Successfully opened model file, fd: %d", larodModelFd);
+
+    // Check file size
+    struct stat modelStat;
+    if (fstat(larodModelFd, &modelStat) == 0) {
+        syslog(LOG_INFO, "DEBUG: Model file size: %ld bytes", modelStat.st_size);
+    } else {
+        syslog(LOG_ERR, "DEBUG: Failed to get model file stats: %s", strerror(errno));
     }
 
     syslog(LOG_INFO,
@@ -695,26 +739,6 @@ int main(int argc, char** argv) {
                              &larodOutput1Fd)) {
         goto end;
     }
-    if (!createAndMapTmpFile(OBJECT_DETECTOR_OUT2_FILE_PATTERN,
-                             TENSOR2SIZE,
-                             &larodOutput2Addr,
-                             &larodOutput2Fd)) {
-        goto end;
-    }
-
-    if (!createAndMapTmpFile(OBJECT_DETECTOR_OUT3_FILE_PATTERN,
-                             TENSOR3SIZE,
-                             &larodOutput3Addr,
-                             &larodOutput3Fd)) {
-        goto end;
-    }
-
-    if (!createAndMapTmpFile(OBJECT_DETECTOR_OUT4_FILE_PATTERN,
-                             TENSOR4SIZE,
-                             &larodOutput4Addr,
-                             &larodOutput4Fd)) {
-        goto end;
-    }
 
     // Connect tensors to file descriptors
     syslog(LOG_INFO, "Connect tensors to file descriptors");
@@ -745,21 +769,6 @@ int main(int argc, char** argv) {
 
     syslog(LOG_INFO, "Set output tensors");
     if (!larodSetTensorFd(outputTensors[0], larodOutput1Fd, &error)) {
-        syslog(LOG_ERR, "Failed setting output tensor fd: %s", error->msg);
-        goto end;
-    }
-
-    if (!larodSetTensorFd(outputTensors[1], larodOutput2Fd, &error)) {
-        syslog(LOG_ERR, "Failed setting output tensor fd: %s", error->msg);
-        goto end;
-    }
-
-    if (!larodSetTensorFd(outputTensors[2], larodOutput3Fd, &error)) {
-        syslog(LOG_ERR, "Failed setting output tensor fd: %s", error->msg);
-        goto end;
-    }
-
-    if (!larodSetTensorFd(outputTensors[3], larodOutput4Fd, &error)) {
         syslog(LOG_ERR, "Failed setting output tensor fd: %s", error->msg);
         goto end;
     }
@@ -877,21 +886,6 @@ int main(int argc, char** argv) {
             goto end;
         }
 
-        if (lseek(larodOutput2Fd, 0, SEEK_SET) == -1) {
-            syslog(LOG_ERR, "Unable to rewind output file position: %s", strerror(errno));
-            goto end;
-        }
-
-        if (lseek(larodOutput3Fd, 0, SEEK_SET) == -1) {
-            syslog(LOG_ERR, "Unable to rewind output file position: %s", strerror(errno));
-            goto end;
-        }
-
-        if (lseek(larodOutput4Fd, 0, SEEK_SET) == -1) {
-            syslog(LOG_ERR, "Unable to rewind output file position: %s", strerror(errno));
-            goto end;
-        }
-
         gettimeofday(&startTs, NULL);
         if (!larodRunJob(conn, infReq, &error)) {
             syslog(LOG_ERR,
@@ -907,60 +901,23 @@ int main(int argc, char** argv) {
                                    ((endTs.tv_usec - startTs.tv_usec) / 1000));
         syslog(LOG_INFO, "Ran inference for %u ms", elapsedMs);
 
-        float* locations          = (float*)larodOutput1Addr;
-        float* classes            = (float*)larodOutput2Addr;
-        float* scores             = (float*)larodOutput3Addr;
-        float* numberOfDetections = (float*)larodOutput4Addr;
+        float* phoneProbability = (float*)larodOutput1Addr;
 
-        if ((int)numberOfDetections[0] == 0) {
-            syslog(LOG_INFO, "No object is detected");
-            continue;
-        }
-
-        for (int i = 0; i < numberOfDetections[0]; i++) {
-            float top    = locations[4 * i];
-            float left   = locations[4 * i + 1];
-            float bottom = locations[4 * i + 2];
-            float right  = locations[4 * i + 3];
-
-            unsigned int croppedWidthHD = heightFrameHD;
-
-            unsigned int crop_x = left * croppedWidthHD + (widthFrameHD - heightFrameHD) / 2;
-            unsigned int crop_y = top * heightFrameHD;
-            unsigned int crop_w = (right - left) * croppedWidthHD;
-            unsigned int crop_h = (bottom - top) * heightFrameHD;
-
-            if (scores[i] >= threshold / 100.0) {
-                syslog(LOG_INFO,
-                       "Object %d: Classes: %s - Scores: %f - Locations: [%f,%f,%f,%f]",
-                       i,
-                       labels[(int)classes[i]],
-                       scores[i],
-                       top,
-                       left,
-                       bottom,
-                       right);
-
-                unsigned char* crop_buffer = crop_interleaved(ppOutputAddrHD,
-                                                              widthFrameHD,
-                                                              heightFrameHD,
-                                                              CHANNELS,
-                                                              crop_x,
-                                                              crop_y,
-                                                              crop_w,
-                                                              crop_h);
-
-                unsigned long jpeg_size    = 0;
-                unsigned char* jpeg_buffer = NULL;
-                struct jpeg_compress_struct jpeg_conf;
-                set_jpeg_configuration(crop_w, crop_h, CHANNELS, quality, &jpeg_conf);
-                buffer_to_jpeg(crop_buffer, &jpeg_conf, &jpeg_size, &jpeg_buffer);
-                char file_name[32];
-                snprintf(file_name, sizeof(char) * 32, "/tmp/detection_%i.jpg", i);
-                jpeg_to_file(file_name, jpeg_buffer, jpeg_size);
-                free(crop_buffer);
-                free(jpeg_buffer);
-            }
+        if (*phoneProbability >= threshold / 100.0) {
+            syslog(LOG_INFO, "Phone detected! Probability: %f", *phoneProbability);
+            
+            // Save the entire image since we can't crop specific objects
+            unsigned long jpeg_size    = 0;
+            unsigned char* jpeg_buffer = NULL;
+            struct jpeg_compress_struct jpeg_conf;
+            set_jpeg_configuration(widthFrameHD, heightFrameHD, CHANNELS, quality, &jpeg_conf);
+            buffer_to_jpeg(ppOutputAddrHD, &jpeg_conf, &jpeg_size, &jpeg_buffer);
+            char file_name[32];
+            snprintf(file_name, sizeof(char) * 32, "/tmp/phone_detected.jpg");
+            jpeg_to_file(file_name, jpeg_buffer, jpeg_size);
+            free(jpeg_buffer);
+        } else {
+            syslog(LOG_INFO, "No phone detected. Probability: %f", *phoneProbability);
         }
 
         // Release frame reference to provider.
@@ -1028,32 +985,8 @@ end:
         munmap(larodOutput1Addr, TENSOR1SIZE);
     }
 
-    if (larodOutput2Addr != MAP_FAILED) {
-        munmap(larodOutput2Addr, TENSOR2SIZE);
-    }
-
-    if (larodOutput3Addr != MAP_FAILED) {
-        munmap(larodOutput3Addr, TENSOR3SIZE);
-    }
-
-    if (larodOutput4Addr != MAP_FAILED) {
-        munmap(larodOutput4Addr, TENSOR4SIZE);
-    }
-
     if (larodOutput1Fd >= 0) {
         close(larodOutput1Fd);
-    }
-
-    if (larodOutput2Fd >= 0) {
-        close(larodOutput2Fd);
-    }
-
-    if (larodOutput3Fd >= 0) {
-        close(larodOutput3Fd);
-    }
-
-    if (larodOutput4Fd >= 0) {
-        close(larodOutput4Fd);
     }
     larodDestroyJobRequest(&ppReq);
     larodDestroyJobRequest(&ppReqHD);
